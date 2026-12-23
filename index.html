@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Halftone Particle Reveal</title>
+    <style>
+        *, *::before, *::after {
+            box-sizing: border-box;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background-color: #000000;
+            overflow: hidden;
+            touch-action: none;
+            font-family: system-ui, -apple-system, sans-serif;
+        }
+        #particleCanvas {
+            display: block;
+            position: fixed;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            background: #000000;
+        }
+        #errorMsg {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #f87171;
+            font-size: 14px;
+            text-align: center;
+            line-height: 1.6;
+            max-width: 85vw;
+            display: none;
+            z-index: 10;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="particleCanvas"></canvas>
+    <div id="errorMsg"></div>
+
+    <script>
+        (function () {
+            'use strict';
+
+            // =====================================================================
+            // 1. RELATIVE PHOTO PATHS (keep 1.webp, 2.webp, 3.webp in same folder)
+            // =====================================================================
+            const PHOTO_PATHS = [
+                './1.webp', // Slot 1: Vortex Swirl
+                './2.webp', // Slot 2: Horizon Wave Sweep
+                './3.webp'  // Slot 3: Radial Burst & Focus
+            ];
+
+            // =====================================================================
+            // 2. TUNED VALUES
+            // =====================================================================
+            const dotSpacing     = 3;     // 3px
+            const dotSizeMult    = 0.44;  // Particle size multiplier
+            const contrastBoost  = 4.0;   // 4.0
+            const blackThreshold = 0.12;  // 0.12
+            const animSpeed      = 0.7;   // 0.7x
+            const holdDuration   = 3.0;   // 3.0s
+
+            const CONVERGE_DURATION = 1.6;
+            const SCATTER_DURATION  = 1.25;
+
+            // =====================================================================
+            // Engine Setup
+            // =====================================================================
+            const canvas = document.getElementById('particleCanvas');
+            const ctx = canvas.getContext('2d');
+            const errorMsg = document.getElementById('errorMsg');
+
+            let viewW = window.innerWidth;
+            let viewH = window.innerHeight;
+            let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+            let currentIndex = 0;
+            let isScattered = false;
+            let cyclePhase = 'converge';
+            let phaseTimer = 0;
+            let simTime = 0;
+            let started = false;
+
+            let particles = [];
+            const pointer = { x: -9999, y: -9999, active: false, radius: 95 };
+
+            const portraits = [
+                { animType: 'vortex', image: null },
+                { animType: 'wave',   image: null },
+                { animType: 'radial', image: null }
+            ];
+
+            function showError(text) {
+                errorMsg.style.display = 'block';
+                errorMsg.innerHTML = text;
+            }
+
+            // Sampling Engine (your photos only — no predefined silhouettes)
+            function applySCurve(val, k) {
+                const centered = val - 0.5;
+                const boosted = 0.5 + 0.5 * Math.tanh(centered * k * 2.15) / Math.tanh(0.5 * k * 2.15);
+                return Math.max(0, Math.min(1, boosted));
+            }
+
+            function samplePortraitTargets(img) {
+                const off = document.createElement('canvas');
+                const octx = off.getContext('2d', { willReadFrequently: true });
+
+                const maxDimW = Math.min(viewW * 0.88, 760);
+                const maxDimH = Math.min(viewH * 0.85, 760);
+
+                const srcW = img.naturalWidth || 480;
+                const srcH = img.naturalHeight || 600;
+                const aspect = srcW / srcH;
+
+                let drawW = maxDimW;
+                let drawH = drawW / aspect;
+                if (drawH > maxDimH) {
+                    drawH = maxDimH;
+                    drawW = drawH * aspect;
+                }
+
+                drawW = Math.max(120, Math.floor(drawW));
+                drawH = Math.max(120, Math.floor(drawH));
+
+                off.width = drawW;
+                off.height = drawH;
+
+                octx.fillStyle = '#000000';
+                octx.fillRect(0, 0, drawW, drawH);
+                octx.drawImage(img, 0, 0, drawW, drawH);
+
+                let imgData;
+                try {
+                    imgData = octx.getImageData(0, 0, drawW, drawH).data;
+                } catch (e) {
+                    showError(
+                        'Browser blocked reading image pixels over <b>file://</b>.<br>' +
+                        'Open this folder in VS Code and click <b>Go Live</b>, or run <b>python -m http.server 8000</b> and open <b>http://localhost:8000</b>.'
+                    );
+                    return [];
+                }
+
+                const targets = [];
+                const offsetX = (viewW - drawW) * 0.5;
+                const offsetY = (viewH - drawH) * 0.5;
+                const step = Math.max(2.5, dotSpacing);
+                const maxDotR = step * dotSizeMult;
+
+                for (let y = 0; y < drawH; y += step) {
+                    const iy = Math.floor(y);
+                    for (let x = 0; x < drawW; x += step) {
+                        const ix = Math.floor(x);
+                        const idx = (iy * drawW + ix) * 4;
+                        const lumRaw = (0.299 * imgData[idx] + 0.587 * imgData[idx + 1] + 0.114 * imgData[idx + 2]) / 255;
+                        const lum = applySCurve(lumRaw, contrastBoost);
+                        if (lum < blackThreshold) continue;
+                        const norm = (lum - blackThreshold) / Math.max(0.05, 1 - blackThreshold);
+                        targets.push({
+                            tx: offsetX + x,
+                            ty: offsetY + y,
+                            tr: Math.max(0.45, norm * maxDotR),
+                            lum: lum
+                        });
+                    }
+                }
+                return targets;
+            }
+
+            function getNextIndex(fromIdx) {
+                const valid = [];
+                for (let i = 0; i < portraits.length; i++) {
+                    if (portraits[i].image) valid.push(i);
+                }
+                if (valid.length === 0) return fromIdx;
+                const pos = valid.indexOf(fromIdx);
+                return valid[(pos + 1) % valid.length];
+            }
+
+            function loadPortrait(index, scatterImpulse) {
+                const cfg = portraits[index];
+                if (!cfg || !cfg.image) return;
+
+                currentIndex = index;
+                const targets = samplePortraitTargets(cfg.image);
+                if (targets.length === 0) return;
+
+                for (let i = targets.length - 1; i > 0; i--) {
+                    const j = Math.floor(Math.random() * (i + 1));
+                    const tmp = targets[i];
+                    targets[i] = targets[j];
+                    targets[j] = tmp;
+                }
+
+                const existing = particles.length;
+                const needed = targets.length;
+                const cx = viewW * 0.5;
+                const cy = viewH * 0.5;
+                const maxDiag = Math.max(1, Math.hypot(cx, cy));
+
+                for (let i = 0; i < needed; i++) {
+                    const t = targets[i];
+                    let delay = 0;
+                    if (cfg.animType === 'wave') {
+                        const nx = Math.max(0, Math.min(1, t.tx / Math.max(1, viewW)));
+                        const ny = 1 - Math.max(0, Math.min(1, t.ty / Math.max(1, viewH)));
+                        delay = (nx * 0.55 + ny * 0.35) * 0.72;
+                    } else if (cfg.animType === 'radial') {
+                        delay = (Math.hypot(t.tx - cx, t.ty - cy) / maxDiag) * 0.85;
+                    } else {
+                        delay = Math.random() * 0.18;
+                    }
+
+                    if (i < existing) {
+                        const p = particles[i];
+                        p.tx = t.tx;
+                        p.ty = t.ty;
+                        p.tr = t.tr;
+                        p.lum = t.lum;
+                        p.delay = delay;
+                        p.active = true;
+                        p.locked = false;
+
+                        if (scatterImpulse) {
+                            if (cfg.animType === 'wave') {
+                                const side = Math.random() > 0.3 ? -1 : 1;
+                                p.x = side < 0 ? -Math.random() * 140 : viewW + Math.random() * 140;
+                                p.y = t.ty + (Math.random() - 0.5) * 160;
+                                p.vx = (Math.random() - 0.5) * 2.5;
+                                p.vy = (Math.random() - 0.5) * 2.0;
+                            } else if (cfg.animType === 'radial') {
+                                const ang = Math.atan2(t.ty - cy, t.tx - cx);
+                                const burstR = (Math.random() > 0.5 ? 1 : -1) * (120 + Math.random() * 240);
+                                p.x = t.tx + Math.cos(ang) * burstR;
+                                p.y = t.ty + Math.sin(ang) * burstR;
+                                p.vx = Math.cos(ang) * (2.5 + Math.random() * 3.5);
+                                p.vy = Math.sin(ang) * (2.5 + Math.random() * 3.5);
+                            } else {
+                                const ang = Math.atan2(p.y - cy, p.x - cx) + (Math.random() - 0.5) * 1.4;
+                                const spd = 2.8 + Math.random() * 6.2;
+                                p.vx += Math.cos(ang) * spd;
+                                p.vy += Math.sin(ang) * spd;
+                            }
+                        }
+                    } else {
+                        particles.push({
+                            x: Math.random() * viewW,
+                            y: Math.random() * viewH,
+                            vx: (Math.random() - 0.5) * 2.2,
+                            vy: (Math.random() - 0.5) * 2.2,
+                            tx: t.tx,
+                            ty: t.ty,
+                            r: 0.5 + Math.random() * 1.6,
+                            tr: t.tr,
+                            lum: t.lum,
+                            delay: delay,
+                            phase: Math.random() * Math.PI * 2,
+                            swirlDir: Math.random() > 0.5 ? 1 : -1,
+                            active: true,
+                            locked: false
+                        });
+                    }
+                }
+
+                for (let i = needed; i < existing; i++) {
+                    const p = particles[i];
+                    p.active = false;
+                    p.locked = false;
+                    p.tr = 0.55 + Math.random() * 0.9;
+                }
+
+                isScattered = false;
+                cyclePhase = 'converge';
+                phaseTimer = 0;
+            }
+
+            function triggerScatter() {
+                isScattered = true;
+                for (let i = 0; i < particles.length; i++) {
+                    const p = particles[i];
+                    p.locked = false;
+                    const ang = Math.atan2(p.y - viewH * 0.5, p.x - viewW * 0.5) + (Math.random() - 0.5) * 1.15;
+                    const spd = 3.5 + Math.random() * 7.5;
+                    p.vx += Math.cos(ang) * spd;
+                    p.vy += Math.sin(ang) * spd;
+                }
+            }
+
+            function applyCanvasSize() {
+                viewW = window.innerWidth;
+                viewH = window.innerHeight;
+                dpr = Math.min(window.devicePixelRatio || 1, 2);
+                canvas.width = Math.floor(viewW * dpr);
+                canvas.height = Math.floor(viewH * dpr);
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            }
+
+            let resizeTimer = null;
+            window.addEventListener('resize', () => {
+                clearTimeout(resizeTimer);
+                resizeTimer = setTimeout(() => {
+                    applyCanvasSize();
+                    if (started) loadPortrait(currentIndex, false);
+                }, 140);
+            });
+
+            // Pointer / Touch Repulsion
+            window.addEventListener('mousemove', (e) => {
+                pointer.x = e.clientX;
+                pointer.y = e.clientY;
+                pointer.active = true;
+            });
+            window.addEventListener('mouseleave', () => { pointer.active = false; });
+            canvas.addEventListener('touchstart', (e) => {
+                if (e.touches.length > 0) {
+                    pointer.x = e.touches[0].clientX;
+                    pointer.y = e.touches[0].clientY;
+                    pointer.active = true;
+                }
+            }, { passive: true });
+            canvas.addEventListener('touchmove', (e) => {
+                if (e.touches.length > 0) {
+                    pointer.x = e.touches[0].clientX;
+                    pointer.y = e.touches[0].clientY;
+                    pointer.active = true;
+                }
+            }, { passive: true });
+            canvas.addEventListener('touchend', () => { pointer.active = false; });
+
+            // Main Loop
+            let lastFrameTime = performance.now();
+            function animate(now) {
+                const rawDt = (now - lastFrameTime) / 1000;
+                lastFrameTime = now;
+                const dt = Math.min(rawDt, 0.05);
+                simTime += dt * animSpeed;
+
+                if (started) {
+                    phaseTimer += dt;
+                    if (cyclePhase === 'converge' && phaseTimer >= CONVERGE_DURATION) {
+                        cyclePhase = 'hold';
+                        phaseTimer = 0;
+                    } else if (cyclePhase === 'hold' && phaseTimer >= holdDuration) {
+                        triggerScatter();
+                        cyclePhase = 'scatter';
+                        phaseTimer = 0;
+                    } else if (cyclePhase === 'scatter' && phaseTimer >= SCATTER_DURATION) {
+                        loadPortrait(getNextIndex(currentIndex), true);
+                    }
+                }
+
+                ctx.fillStyle = '#000000';
+                ctx.fillRect(0, 0, viewW, viewH);
+
+                const springK = 0.092 * animSpeed;
+                const damping = Math.pow(0.79, animSpeed);
+                const prSq = pointer.radius * pointer.radius;
+                const activeAnim = portraits[currentIndex].animType;
+
+                for (let i = 0; i < particles.length; i++) {
+                    const p = particles[i];
+                    let repelled = false;
+
+                    if (pointer.active) {
+                        const pdx = p.x - pointer.x;
+                        const pdy = p.y - pointer.y;
+                        const distSq = pdx * pdx + pdy * pdy;
+                        if (distSq < prSq && distSq > 0.01) {
+                            const dist = Math.sqrt(distSq);
+                            const force = (1 - dist / pointer.radius) * 7.2;
+                            p.vx += (pdx / dist) * force;
+                            p.vy += (pdy / dist) * force;
+                            p.locked = false;
+                            repelled = true;
+                        }
+                    }
+
+                    if (p.active && !isScattered) {
+                        if (cyclePhase === 'converge' && phaseTimer < (p.delay || 0)) {
+                            p.x += Math.sin(simTime * 1.4 + p.phase) * 0.45;
+                            p.y += Math.cos(simTime * 1.2 + p.phase) * 0.45;
+                        } else if (!p.locked || repelled) {
+                            const dx = p.tx - p.x;
+                            const dy = p.ty - p.y;
+                            const distSq = dx * dx + dy * dy;
+
+                            if (activeAnim === 'vortex' && distSq > 600) {
+                                const dist = Math.sqrt(distSq);
+                                const swirl = Math.min(0.65, dist / 760) * 0.82 * p.swirlDir;
+                                p.vx += (-dy / dist) * swirl * animSpeed;
+                                p.vy += (dx / dist) * swirl * animSpeed;
+                            } else if (activeAnim === 'wave' && distSq > 420) {
+                                const waveAmp = Math.min(1.0, Math.sqrt(distSq) / 400);
+                                p.vy += Math.sin(simTime * 4.5 + p.tx * 0.02 + p.phase) * 0.55 * waveAmp * animSpeed;
+                            } else if (activeAnim === 'radial' && distSq > 500) {
+                                p.vx += dx * 0.022 * animSpeed;
+                                p.vy += dy * 0.022 * animSpeed;
+                            }
+
+                            p.vx += dx * springK;
+                            p.vy += dy * springK;
+                            p.vx *= damping;
+                            p.vy *= damping;
+                            p.x += p.vx;
+                            p.y += p.vy;
+                            p.r += (p.tr - p.r) * 0.18;
+
+                            const spdSq = p.vx * p.vx + p.vy * p.vy;
+                            if (distSq < 0.22 && spdSq < 0.08) {
+                                p.x = p.tx;
+                                p.y = p.ty;
+                                p.vx = 0;
+                                p.vy = 0;
+                                p.r = p.tr;
+                                p.locked = true;
+                            }
+                        }
+                    } else {
+                        p.locked = false;
+                        p.vx += Math.sin(simTime * 0.8 + p.phase) * 0.11 * animSpeed;
+                        p.vy += Math.cos(simTime * 0.65 + p.phase * 1.3) * 0.11 * animSpeed;
+                        p.vx *= 0.92;
+                        p.vy *= 0.92;
+                        p.x += p.vx;
+                        p.y += p.vy;
+
+                        const ambientR = p.active ? Math.max(0.75, p.tr * 0.7) : p.tr;
+                        p.r += (ambientR - p.r) * 0.08;
+
+                        if (p.x < -20) p.x = viewW + 20;
+                        if (p.x > viewW + 20) p.x = -20;
+                        if (p.y < -20) p.y = viewH + 20;
+                        if (p.y > viewH + 20) p.y = -20;
+                    }
+
+                    if (p.active && !isScattered) {
+                        ctx.fillStyle = '#ffffff';
+                    } else if (p.active && isScattered) {
+                        ctx.fillStyle = `rgba(255,255,255,${(0.32 + p.lum * 0.45).toFixed(2)})`;
+                    } else {
+                        ctx.fillStyle = 'rgba(255,255,255,0.22)';
+                    }
+
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+
+                requestAnimationFrame(animate);
+            }
+
+            // Wait for photos to load, then boot the loop immediately
+            applyCanvasSize();
+
+            let loadedCount = 0;
+            let failedPaths = [];
+
+            function tryStart() {
+                if (started) return;
+                const firstValid = portraits.findIndex((p) => p.image !== null);
+                if (firstValid !== -1) {
+                    started = true;
+                    loadPortrait(firstValid, true);
+                    lastFrameTime = performance.now();
+                    requestAnimationFrame(animate);
+                } else if (loadedCount === PHOTO_PATHS.length) {
+                    showError(
+                        'Could not load any photos (' + failedPaths.join(', ') + ').<br>' +
+                        'Check that <b>1.webp</b>, <b>2.webp</b>, and <b>3.webp</b> are in the exact same folder as <b>index.html</b>.'
+                    );
+                }
+            }
+
+            PHOTO_PATHS.forEach((path, idx) => {
+                const img = new Image();
+                img.onload = () => {
+                    portraits[idx].image = img;
+                    loadedCount++;
+                    if (idx === 0 || !started) {
+                        tryStart();
+                    }
+                };
+                img.onerror = () => {
+                    failedPaths.push(path);
+                    loadedCount++;
+                    tryStart();
+                };
+                img.src = path;
+            });
+        })();
+    </script>
+</body>
+</html>
